@@ -24,7 +24,8 @@ jobs:
           docker compose run --rm daemon
           sh -c "coverage run test.py && coverage xml && coverage report"
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        # yamllint disable-line rule:line-length
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage.xml
