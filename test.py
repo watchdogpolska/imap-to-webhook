@@ -1,12 +1,18 @@
 import gzip
+import imaplib
+import io
 import json
 import os
 import re
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stdout
+from unittest.mock import MagicMock, call, patch
 
+import requests
 from html2text import html2text
 
+import daemon
+from config import get_config
 from extract_raw_content import constants, html, text, utils
 from mail_parser import get_text, get_to_plus, parse_mail_from_bytes, serialize_mail
 
@@ -1532,6 +1538,283 @@ that this line is intact."""
         self.assertIn("Pozdrawiam", text["content"])
         self.assertNotIn("Pozdrawiam", text["quote"])
         self.assertIn("nazwa.pl", text["quote"])
+
+
+WEBHOOK = "http://webhook.test/"
+BASE_ENV = {"IMAP_URL": "imap+ssl://user:pass@mail.test/", "WEBHOOK_URL": WEBHOOK}
+
+
+def make_response(status_code, body=b""):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    res = requests.Response()
+    res.status_code = status_code
+    res._content = body
+    res.url = WEBHOOK
+    return res
+
+
+class TestConfig(unittest.TestCase):
+    def test_full_imap_url(self):
+        config = get_config(
+            {
+                "IMAP_URL": "imap+ssl://us%40er:p%40ss%3A@mail.test/"
+                "?inbox=IN&error=ERR&success=OK&refused=REF",
+                "WEBHOOK_URL": WEBHOOK,
+            }
+        )
+        imap = config["imap"]
+        self.assertEqual(imap["hostname"], "mail.test")
+        self.assertEqual(imap["username"], "us@er")
+        self.assertEqual(imap["password"], "p@ss:")
+        self.assertEqual(imap["protocol"], "imap+ssl")
+        self.assertIs(imap["transport"], imaplib.IMAP4_SSL)
+        self.assertEqual(imap["port"], 993)
+        self.assertEqual(imap["inbox"], "IN")
+        self.assertEqual(imap["error"], "ERR")
+        self.assertEqual(imap["success"], "OK")
+        self.assertEqual(imap["refused"], "REF")
+        self.assertEqual(config["webhook"], WEBHOOK)
+
+    def test_defaults(self):
+        config = get_config({"IMAP_URL": "imap://mail.test", "WEBHOOK_URL": WEBHOOK})
+        imap = config["imap"]
+        self.assertIsNone(imap["username"])
+        self.assertIsNone(imap["password"])
+        self.assertIs(imap["transport"], imaplib.IMAP4)
+        self.assertEqual(imap["port"], 143)
+        self.assertEqual(imap["inbox"], "INBOX")
+        self.assertEqual(imap["error"], "ERROR")
+        self.assertEqual(imap["success"], "SUCCESS")
+        self.assertEqual(imap["refused"], "REFUSED")
+        self.assertEqual(imap["on_success"], "move")
+        self.assertFalse(config["compress_eml"])
+        self.assertEqual(config["delay"], 60)
+        self.assertIsNone(config["sentry_dsn"])
+
+    def test_env_overrides(self):
+        config = get_config(
+            {
+                **BASE_ENV,
+                # Three S's: legacy spelling kept for backwards compatibility.
+                "ON_SUCCESSS": "delete",
+                "COMPRESS_EML": "true",
+                "DELAY": "5",
+                "SENTRY_DSN": "https://key@sentry.test/1",
+            }
+        )
+        self.assertEqual(config["imap"]["on_success"], "delete")
+        self.assertTrue(config["compress_eml"])
+        self.assertEqual(config["delay"], 5)
+        self.assertEqual(config["sentry_dsn"], "https://key@sentry.test/1")
+
+    def test_correctly_spelled_on_success_is_ignored(self):
+        config = get_config({**BASE_ENV, "ON_SUCCESS": "delete"})
+        self.assertEqual(config["imap"]["on_success"], "move")
+
+    def test_compress_eml_only_true_for_lowercase_true(self):
+        for value in ("True", "1", "yes"):
+            with self.subTest(value=value):
+                config = get_config({**BASE_ENV, "COMPRESS_EML": value})
+                self.assertFalse(config["compress_eml"])
+
+    def test_unsupported_scheme_raises(self):
+        with self.assertRaises(KeyError):
+            get_config({"IMAP_URL": "pop3://mail.test", "WEBHOOK_URL": WEBHOOK})
+
+    def test_missing_required_env_raises(self):
+        with self.assertRaises(KeyError):
+            get_config({"IMAP_URL": "imap://mail.test"})
+        with self.assertRaises(KeyError):
+            get_config({"WEBHOOK_URL": WEBHOOK})
+
+
+class TestProcessMsg(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config(BASE_ENV)
+        self.client = MagicMock()
+        self.client.fetch.return_value = get_email_as_bytes("html_only.eml")
+        self.session = MagicMock()
+        sentry_patcher = patch("daemon.sentry_sdk")
+        self.sentry = sentry_patcher.start()
+        self.addCleanup(sentry_patcher.stop)
+
+    def process(self, response=None):
+        if response is not None:
+            self.session.post.return_value = response
+        with redirect_stdout(io.StringIO()):
+            daemon.process_msg(self.client, b"7", self.config, self.session)
+
+    def assert_moved_to_error(self):
+        self.client.move.assert_called_once_with(b"7", "ERROR")
+        self.client.mark_delete.assert_not_called()
+        self.sentry.capture_exception.assert_called_once()
+
+    def test_posts_serialized_mail_to_webhook(self):
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.fetch.assert_called_once_with(b"7")
+        url = self.session.post.call_args.args[0]
+        files = self.session.post.call_args.kwargs["files"]
+        self.assertEqual(url, WEBHOOK)
+        self.assertIn("manifest", [name for name, _ in files])
+        self.assertIn("eml", [name for name, _ in files])
+
+    def test_success_moves_to_success_folder(self):
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.move.assert_called_once_with(b"7", "SUCCESS")
+        self.client.mark_delete.assert_not_called()
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_success_with_delete_marks_deleted(self):
+        self.config["imap"]["on_success"] = "delete"
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.mark_delete.assert_called_once_with(b"7")
+        self.client.move.assert_not_called()
+
+    def test_success_with_other_action_leaves_message(self):
+        self.config["imap"]["on_success"] = "nothing"
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.mark_delete.assert_not_called()
+        self.client.move.assert_not_called()
+
+    def test_refused_moves_to_refused_folder(self):
+        self.process(make_response(422, {"status": "REFUSED", "reason": "spam"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_refused_without_folder_in_config_uses_default(self):
+        del self.config["imap"]["refused"]
+        self.process(make_response(400, {"status": "REFUSED"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+
+    def test_client_error_without_refused_marker_moves_to_error(self):
+        self.process(make_response(400, {"status": "INVALID"}))
+        self.assert_moved_to_error()
+
+    def test_client_error_with_non_json_body_moves_to_error(self):
+        self.process(make_response(404, b"<html>Not Found</html>"))
+        self.assert_moved_to_error()
+
+    def test_client_error_with_json_list_moves_to_error(self):
+        self.process(make_response(400, ["REFUSED"]))
+        self.assert_moved_to_error()
+
+    def test_server_error_moves_to_error(self):
+        self.process(make_response(503, b"Service Unavailable"))
+        self.assert_moved_to_error()
+
+    def test_server_error_with_refused_marker_is_treated_as_refused(self):
+        # Current behaviour: the refusal check is `status_code >= 400`,
+        # so a 5xx carrying the REFUSED marker is also treated as refused.
+        self.process(make_response(500, {"status": "REFUSED"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_success_with_non_json_body_moves_to_error(self):
+        self.process(make_response(200, b"ok"))
+        self.assert_moved_to_error()
+
+    def test_network_error_moves_to_error(self):
+        self.session.post.side_effect = requests.ConnectionError("down")
+        self.process()
+        self.assert_moved_to_error()
+
+    def test_serialization_error_moves_to_error_without_posting(self):
+        with patch("daemon.serialize_mail", side_effect=ValueError("bad mail")):
+            self.process()
+        self.session.post.assert_not_called()
+        self.assert_moved_to_error()
+
+    def test_compress_eml_setting_is_passed_to_serializer(self):
+        self.config["compress_eml"] = True
+        with patch("daemon.serialize_mail", return_value=[]) as serialize:
+            self.process(make_response(200, {"status": "OK"}))
+        serialize.assert_called_once_with(self.client.fetch.return_value, True)
+
+
+class StopLoop(Exception):
+    pass
+
+
+class TestLoop(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config({**BASE_ENV, "DELAY": "7"})
+        self.session = MagicMock()
+        for target in ("daemon.IMAPClient", "daemon.process_msg", "daemon.time"):
+            patcher = patch(target)
+            setattr(self, target.split(".")[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        self.time.sleep.side_effect = StopLoop
+        self.client = self.IMAPClient.return_value
+
+    def run_loop(self):
+        with redirect_stdout(io.StringIO()), self.assertRaises(StopLoop):
+            daemon.loop(self.config, self.session)
+
+    def test_processes_one_message_per_iteration_without_sleeping(self):
+        self.client.get_mail_ids.side_effect = [[b"1", b"2"], [b"2"], []]
+        self.run_loop()
+        self.assertEqual(
+            self.process_msg.call_args_list,
+            [
+                call(self.client, b"1", self.config, self.session, None),
+                call(self.client, b"2", self.config, self.session, None),
+            ],
+        )
+        self.assertEqual(self.IMAPClient.call_count, 3)
+        self.assertEqual(self.client.expunge.call_count, 3)
+        self.assertEqual(self.client.connection_close.call_count, 3)
+        self.time.sleep.assert_called_once_with(7)
+
+    def test_sleeps_when_inbox_empty(self):
+        self.client.get_mail_ids.return_value = []
+        self.run_loop()
+        self.process_msg.assert_not_called()
+        self.client.expunge.assert_called_once()
+        self.client.connection_close.assert_called_once()
+        self.time.sleep.assert_called_once_with(7)
+
+
+class TestDaemonMain(unittest.TestCase):
+    def setUp(self):
+        for target in ("daemon.loop", "daemon.sentry_sdk"):
+            patcher = patch(target)
+            setattr(self, target.split(".")[1], patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def run_main(self, env):
+        out = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+            daemon.main()
+        return out.getvalue()
+
+    def test_masks_password_in_printed_config(self):
+        output = self.run_main(
+            {"IMAP_URL": "imap://user:s3cret@mail.test/", "WEBHOOK_URL": WEBHOOK}
+        )
+        self.assertNotIn("s3cret", output)
+        self.assertIn("********", output)
+        config = self.loop.call_args.args[0]
+        self.assertEqual(config["imap"]["password"], "s3cret")
+
+    def test_without_sentry_runs_loop(self):
+        self.run_main(BASE_ENV)
+        self.sentry_sdk.init.assert_called_once_with(dsn=None, traces_sample_rate=1.0)
+        self.loop.assert_called_once()
+        self.assertIsInstance(self.loop.call_args.args[1], requests.Session)
+
+    def test_with_sentry_reports_loop_crash(self):
+        self.loop.side_effect = RuntimeError("boom")
+        self.run_main({**BASE_ENV, "SENTRY_DSN": "https://key@sentry.test/1"})
+        self.sentry_sdk.init.assert_called_once_with(
+            dsn="https://key@sentry.test/1", traces_sample_rate=1.0
+        )
+        self.sentry_sdk.capture_exception.assert_called_once_with(self.loop.side_effect)
+
+    def test_without_sentry_loop_crash_propagates(self):
+        self.loop.side_effect = RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            self.run_main(BASE_ENV)
 
 
 if __name__ == "__main__":
