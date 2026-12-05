@@ -8,3 +8,11 @@ exclude = '''
     | docs
 )/
 '''
+
+[tool.coverage.run]
+source = ["."]
+omit = ["test.py", "mock/*"]
+relative_files = true
+
+[tool.coverage.report]
+show_missing = true

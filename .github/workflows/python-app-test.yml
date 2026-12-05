@@ -21,5 +21,13 @@ jobs:
         run: docker compose up -d daemon
       # - name: Run pre-commit hooks
       #   uses: pre-commit/action@v2.0.0
-      - name: Run tests
-        run: docker compose run daemon python test.py
+      - name: Run tests with coverage
+        run: >-
+          docker compose run --rm daemon
+          sh -c "coverage run test.py && coverage xml && coverage report"
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          fail_ci_if_error: false
