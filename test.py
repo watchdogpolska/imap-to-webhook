@@ -1,17 +1,22 @@
+import datetime
 import gzip
 import imaplib
 import io
 import json
 import os
 import re
+import runpy
+import sys
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import requests
 from html2text import html2text
 
 import daemon
+import mail_parser
 from config import get_config
 from connection import IMAPClient
 from extract_raw_content import constants, html, text, utils
@@ -1967,6 +1972,375 @@ class TestIMAPClient(unittest.TestCase):
         manager.attach_mock(self.imap.logout, "logout")
         self.call_quietly(client.connection_close)
         self.assertEqual(manager.mock_calls, [call.close(), call.logout()])
+
+
+def make_mime(*parts, headers=None):
+    """Build a raw multipart/mixed message from (part_headers, body) pairs."""
+    boundary = "BOUNDARY"
+    lines = [
+        "From: Alice <alice@example.com>",
+        "To: bob@example.com",
+        "Subject: test",
+        headers,
+        "MIME-Version: 1.0",
+        f'Content-Type: multipart/mixed; boundary="{boundary}"',
+        "",
+    ]
+    for part_headers, body in parts:
+        lines += [f"--{boundary}", part_headers, "", body]
+    lines.append(f"--{boundary}--")
+    return "\r\n".join(line for line in lines if line is not None).encode()
+
+
+def make_simple(headers, body="Hello"):
+    return (headers + "\r\n\r\n" + body).encode()
+
+
+class TestValidateAndNormalize(unittest.TestCase):
+    def test_empty_values(self):
+        self.assertIsNone(mail_parser.validate_and_normalize(None))
+        self.assertIsNone(mail_parser.validate_and_normalize(""))
+
+    def test_strips_brackets_quotes_and_lowercases(self):
+        for raw in (" <John.Doe@Example.COM> ", '"john.doe@example.com"'):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    mail_parser.validate_and_normalize(raw), "john.doe@example.com"
+                )
+
+    def test_internal_domain_accepted_by_fallback(self):
+        self.assertEqual(
+            mail_parser.validate_and_normalize("Admin@Intranet"), "admin@intranet"
+        )
+
+    def test_invalid_addresses_rejected(self):
+        for raw in ("not an email", "a@b@c", "@example.com", "user@"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(mail_parser.validate_and_normalize(raw))
+
+
+class TestExtractEmails(unittest.TestCase):
+    def test_empty(self):
+        for source in (None, "", [], {}):
+            with self.subTest(source=source):
+                self.assertEqual(mail_parser.extract_emails(source), [])
+
+    def test_name_email_tuples(self):
+        source = [("A", "A@Example.com"), ("B", ""), ("C", "invalid")]
+        self.assertEqual(mail_parser.extract_emails(source), ["a@example.com"])
+
+    def test_list_of_dicts(self):
+        source = [
+            {"email": "a@example.com"},
+            {"address": "b@example.com", "display_name": "B"},
+            {},
+            {"name": "no address"},
+        ]
+        self.assertEqual(
+            mail_parser.extract_emails(source), ["a@example.com", "b@example.com"]
+        )
+
+    def test_single_dict(self):
+        self.assertEqual(
+            mail_parser.extract_emails({"name": "C", "email": "c@example.com"}),
+            ["c@example.com"],
+        )
+        self.assertEqual(mail_parser.extract_emails({"name": "C"}), [])
+
+    def test_header_string(self):
+        self.assertEqual(
+            mail_parser.extract_emails('"Doe, A" <a@example.com>, b@example.com'),
+            ["a@example.com", "b@example.com"],
+        )
+
+    def test_unsupported_shapes_return_empty(self):
+        # A plain list of address strings is not one of the supported shapes.
+        self.assertEqual(mail_parser.extract_emails(["a@example.com"]), [])
+        self.assertEqual(mail_parser.extract_emails(42), [])
+
+
+class TestStrHeader(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(mail_parser._str_header(None), "")
+        self.assertEqual(mail_parser._str_header(""), "")
+
+    def test_decodes_rfc2047(self):
+        encoded = "=?utf-8?q?Za=C5=BC=C3=B3=C5=82=C4=87?= =?iso-8859-2?b?vw==?="
+        self.assertEqual(mail_parser._str_header(encoded), "Zażółćż")
+
+    def test_unknown_charset_returns_raw_value(self):
+        raw = "=?x-unknown?q?abc?="
+        self.assertEqual(mail_parser._str_header(raw), raw)
+
+
+class TestMailAdapterHeaders(unittest.TestCase):
+    def test_reads_headers(self):
+        mail = parse_mail_from_bytes(
+            make_simple(
+                "From: Alice <alice@example.com>\r\n"
+                "To: bob@example.com, Carol <carol@example.com>\r\n"
+                "Cc: dave@example.com\r\n"
+                "Bcc: erin@example.com\r\n"
+                "Delivered-To: inbox@example.com\r\n"
+                "Subject: =?utf-8?q?Cze=C5=9B=C4=87?=\r\n"
+                "Message-ID: <id@example.com>\r\n"
+                "Auto-Submitted: auto-replied\r\n"
+                "Date: Mon, 1 Jan 2024 10:00:00 +0100\r\n"
+                "Received: from a by b for <frank@example.com>; Mon, 1 Jan 2024"
+            )
+        )
+        self.assertEqual(mail._from, [("Alice", "alice@example.com")])
+        self.assertEqual(len(mail.to), 2)
+        self.assertEqual(mail.cc, [("", "dave@example.com")])
+        self.assertEqual(mail.bcc, [("", "erin@example.com")])
+        self.assertEqual(mail.delivered_to, [("", "inbox@example.com")])
+        self.assertEqual(mail.subject, "Cześć")
+        self.assertEqual(mail.message_id, "<id@example.com>")
+        self.assertEqual(mail.auto_submitted, "auto-replied")
+        self.assertEqual(mail.date.isoformat(), "2024-01-01T10:00:00+01:00")
+        self.assertEqual(mail.received[0]["for"], "<frank@example.com>")
+        self.assertEqual(mail.text_plain, ["Hello"])
+
+    def test_missing_headers_have_empty_defaults(self):
+        mail = parse_mail_from_bytes(make_simple("X-Nothing: here"))
+        self.assertEqual(mail._from, [])
+        self.assertEqual(mail.to, [])
+        self.assertEqual(mail.subject, "")
+        self.assertEqual(mail.message_id, "")
+        self.assertIsNone(mail.date)
+        self.assertEqual(mail.received, [])
+
+    def test_date_without_timezone_is_naive(self):
+        mail = parse_mail_from_bytes(make_simple("Date: 1 Jan 2024 10:00:00"))
+        self.assertEqual(mail.date, datetime.datetime(2024, 1, 1, 10, 0))
+
+    def test_unparseable_dates_become_none(self):
+        for value in ("garbage", "Mon, 1 Jan 2024 25:61:00 +0000"):
+            with self.subTest(value=value):
+                mail = parse_mail_from_bytes(make_simple(f"Date: {value}"))
+                self.assertIsNone(mail.date)
+
+    def test_received_without_for_clause(self):
+        mail = parse_mail_from_bytes(
+            make_simple("Received: from a by b; Mon, 1 Jan 2024")
+        )
+        self.assertEqual(mail.received, [{"others": "from a by b; Mon, 1 Jan 2024"}])
+
+
+class TestMailAdapterParts(unittest.TestCase):
+    def test_text_and_html_parts(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain; charset=utf-8", "plain"),
+                ("Content-Type: text/html; charset=utf-8", "<p>html</p>"),
+            )
+        )
+        self.assertEqual(mail.text_plain, ["plain"])
+        self.assertEqual(mail.text_html, ["<p>html</p>"])
+        self.assertEqual(mail.attachments, [])
+
+    def test_charset_decoding(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                (
+                    "Content-Type: text/plain; charset=iso-8859-2\r\n"
+                    "Content-Transfer-Encoding: base64",
+                    "v7Y=",
+                )
+            )
+        )
+        self.assertEqual(mail.text_plain, ["żś"])
+
+    def test_unknown_charset_falls_back_to_utf8(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: text/plain; charset=x-unknown", "café"))
+        )
+        self.assertEqual(mail.text_plain, ["café"])
+
+    def test_named_attachment_with_encoded_filename(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain", "body"),
+                (
+                    "Content-Type: application/pdf\r\n"
+                    'Content-Disposition: attachment; filename="=?utf-8?q?'
+                    'r=C3=B3=C5=BCa.pdf?="\r\n'
+                    "Content-Transfer-Encoding: base64",
+                    "JVBERg==",
+                ),
+            )
+        )
+        self.assertEqual(
+            mail.attachments, [{"filename": "róża.pdf", "payload": b"%PDF"}]
+        )
+        self.assertEqual(mail.text_plain, ["body"])
+
+    def test_inline_part_with_content_id_uses_it_as_filename(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                (
+                    "Content-Type: image/png\r\nContent-ID: <logo@example.com>\r\n"
+                    "Content-Transfer-Encoding: base64",
+                    "iVBORw==",
+                )
+            )
+        )
+        self.assertEqual(mail.attachments[0]["filename"], "<logo@example.com>")
+        self.assertEqual(mail.attachments[0]["payload"], b"\x89PNG")
+
+    def test_text_part_with_content_id_stays_text(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: text/html\r\nContent-ID: <x@y>", "<b>hi</b>"))
+        )
+        self.assertEqual(mail.attachments, [])
+        self.assertEqual(mail.text_html, ["<b>hi</b>"])
+
+    def test_rtf_part_becomes_attachment(self):
+        for ctype in ("text/rtf", "application/rtf"):
+            with self.subTest(ctype=ctype):
+                mail = parse_mail_from_bytes(
+                    make_mime((f"Content-Type: {ctype}", "{\\rtf1 hi}"))
+                )
+                self.assertEqual(len(mail.attachments), 1)
+                self.assertRegex(
+                    mail.attachments[0]["filename"], r"^[0-9a-f]{32}\.rtf$"
+                )
+                self.assertEqual(mail.text_plain, [])
+
+    def test_unnamed_attachment_disposition_gets_txt_name(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain", "body"),
+                ("Content-Type: text/plain\r\nContent-Disposition: attachment", "log"),
+            )
+        )
+        self.assertEqual(mail.text_plain, ["body"])
+        self.assertEqual(len(mail.attachments), 1)
+        self.assertRegex(mail.attachments[0]["filename"], r"^[0-9a-f]{32}\.txt$")
+        self.assertEqual(mail.attachments[0]["payload"], b"log")
+
+    def test_unnamed_binary_part_is_ignored(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: application/octet-stream", "data"))
+        )
+        self.assertEqual(mail.attachments, [])
+        self.assertEqual(mail.text_plain, [])
+        self.assertEqual(mail.text_html, [])
+
+
+class TestMailParserHelpers(unittest.TestCase):
+    def test_get_text_plain_only(self):
+        mail = SimpleNamespace(text_html=[], text_plain=["Just text"])
+        result = get_text(mail)
+        self.assertEqual(result["content"], "Just text")
+        self.assertEqual(result["html_content"], "")
+        self.assertEqual(result["html_quote"], "")
+
+    def test_get_text_empty_mail(self):
+        result = get_text(SimpleNamespace(text_html=[], text_plain=[]))
+        self.assertEqual(
+            result, {"html_content": "", "content": "", "html_quote": "", "quote": ""}
+        )
+
+    def test_get_auto_reply_type(self):
+        report = "multipart/report; report-type=disposition-notification"
+        cases = [
+            (report, "", "disposition-notification"),
+            ("text/plain", "Auto-Replied", "vacation-reply"),
+            ("text/plain", "auto-generated", None),
+            ("text/plain", "", None),
+        ]
+        for content_type, auto_submitted, want in cases:
+            with self.subTest(content_type=content_type, auto=auto_submitted):
+                mail = SimpleNamespace(
+                    content_type=content_type, auto_submitted=auto_submitted
+                )
+                self.assertEqual(mail_parser.get_auto_reply_type(mail), want)
+
+    def test_get_to_plus_collects_all_recipients(self):
+        mail = SimpleNamespace(
+            to=[("", "To@example.com")],
+            delivered_to=[("", "delivered@example.com")],
+            cc=[("", "cc@example.com")],
+            bcc=[("", "bcc@example.com")],
+            received=[
+                {"others": "by mx for other@example.com; date"},
+                {"others": "x", "for": "<for@example.com>"},
+                {"others": "no recipient here"},
+            ],
+        )
+        self.assertEqual(
+            sorted(get_to_plus(mail)),
+            [
+                "bcc@example.com",
+                "cc@example.com",
+                "delivered@example.com",
+                "for@example.com",
+                "other@example.com",
+                "to@example.com",
+            ],
+        )
+
+    def test_get_attachments_skips_unusable_payload(self):
+        mail = SimpleNamespace(
+            message_id="<m@example.com>",
+            attachments=[
+                {"filename": "bad.txt", "payload": "not bytes"},
+                {"filename": "good.bin", "payload": b"\x00\x01"},
+            ],
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            attachments = mail_parser.get_attachments(mail)
+        self.assertEqual(len(attachments), 1)
+        name, data, mime = attachments[0]
+        self.assertEqual(
+            (name, data.read(), mime),
+            ("good.bin", b"\x00\x01", "application/octet-stream"),
+        )
+        self.assertIn("bad.txt", out.getvalue())
+
+    def test_get_eml(self):
+        raw = b"Subject: x\r\n\r\nbody"
+        self.assertEqual(mail_parser.get_eml(raw, False), raw)
+        self.assertEqual(gzip.decompress(mail_parser.get_eml(raw, True)), raw)
+
+    def test_manifest_without_date(self):
+        mail = parse_mail_from_bytes(make_simple("Subject: no date"))
+        manifest = mail_parser.get_manifest(mail, False)
+        self.assertEqual(manifest["headers"]["date"], [])
+        self.assertEqual(manifest["version"], "v2")
+        self.assertEqual(manifest["files_count"], 0)
+        self.assertEqual(manifest["eml"], {"compressed": False})
+
+    def test_serialize_mail_compressed(self):
+        raw = make_mime(
+            ("Content-Type: text/plain", "body"),
+            (
+                "Content-Type: application/pdf\r\n"
+                'Content-Disposition: attachment; filename="a.pdf"',
+                "pdf",
+            ),
+        )
+        parts = serialize_mail(raw, compress_eml=True)
+        self.assertEqual([name for name, _ in parts], ["manifest", "eml", "attachment"])
+        manifest = json.loads(parts[0][1][1].read())
+        self.assertTrue(manifest["eml"]["compressed"])
+        self.assertEqual(manifest["file_names"], [{"filename": "a.pdf"}])
+        eml_name, eml_data, eml_mime = parts[1][1]
+        self.assertRegex(eml_name, r"^[0-9a-f]{32}\.eml\.gz$")
+        self.assertEqual(eml_mime, "application/gzip")
+        self.assertEqual(gzip.decompress(eml_data.read()), raw)
+        self.assertEqual(parts[2][1][0], "a.pdf")
+
+    def test_cli_prints_manifest(self):
+        path = os.path.join(os.path.dirname(__file__), "mails", "html_only.eml")
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["mail_parser.py", path]), redirect_stdout(out):
+            runpy.run_path(mail_parser.__file__, run_name="__main__")
+        manifest = json.loads(out.getvalue())
+        self.assertEqual(manifest["version"], "v2")
+        self.assertIn("headers", manifest)
 
 
 if __name__ == "__main__":
