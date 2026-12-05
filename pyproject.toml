@@ -1,7 +1,7 @@
 
 [tool.black]
 line-length = 88
-target-version = ['py312']
+target-version = ['py314']
 exclude = '''
 /(
     node_modules
