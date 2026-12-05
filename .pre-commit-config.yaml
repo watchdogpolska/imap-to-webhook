@@ -15,12 +15,23 @@ default_language_version:
   python: python3
 minimum_pre_commit_version: "1.20.0"
 repos:
+  - repo: local
+    hooks:
+      - id: check-python-versions
+        name: Python versions match Dockerfile
+        entry: python3 scripts/check_python_versions.py
+        language: system
+        pass_filenames: false
+        files: >-
+          (?x)^(Dockerfile|Dockerfile\.production|mock/Dockerfile|
+          pyproject\.toml|\.pre-commit-config\.yaml|
+          scripts/check_python_versions\.py)$
   - repo: https://github.com/asottile/pyupgrade
     rev: v3.22.0
     hooks:
       - id: pyupgrade
         args:
-          - --py3-only
+          - --py314-plus
   - repo: https://github.com/pycqa/isort
     rev: 10.0.0b1
     hooks:

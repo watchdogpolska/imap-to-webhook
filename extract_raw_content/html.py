@@ -1,10 +1,9 @@
 import re
-from typing import Tuple
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 
-def strip_email_quote(msg_body) -> Tuple[str, str]:
+def strip_email_quote(msg_body) -> tuple[str, str]:
     """
     Return ``(clean_html, quote_html)`` where *quote_html* contains every
     fragment that looks like an earlier-message quotation and *clean_html*
