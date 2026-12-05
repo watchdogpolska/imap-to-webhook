@@ -13,6 +13,7 @@ from html2text import html2text
 
 import daemon
 from config import get_config
+from connection import IMAPClient
 from extract_raw_content import constants, html, text, utils
 from mail_parser import get_text, get_to_plus, parse_mail_from_bytes, serialize_mail
 
@@ -1815,6 +1816,157 @@ class TestDaemonMain(unittest.TestCase):
         self.loop.side_effect = RuntimeError("boom")
         with self.assertRaises(RuntimeError):
             self.run_main(BASE_ENV)
+
+
+class TestIMAPClient(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config(
+            {
+                "IMAP_URL": "imap+ssl://user:pass@mail.test/?inbox=IN",
+                "WEBHOOK_URL": WEBHOOK,
+            }
+        )
+        self.transport = MagicMock()
+        self.config["imap"]["transport"] = self.transport
+        self.imap = self.transport.return_value
+        self.imap.login.return_value = ("OK", [b"Logged in"])
+        self.imap.select.return_value = ("OK", [b"3"])
+        self.imap.uid.return_value = ("OK", [None])
+
+    def connect(self):
+        with redirect_stdout(io.StringIO()):
+            return IMAPClient(self.config)
+
+    def call_quietly(self, func, *args):
+        with redirect_stdout(io.StringIO()):
+            return func(*args)
+
+    # --- connecting -------------------------------------------------------
+
+    def test_connects_logs_in_and_selects_inbox(self):
+        client = self.connect()
+        self.transport.assert_called_once_with(host="mail.test", port=993)
+        self.imap.login.assert_called_once_with("user", "pass")
+        self.imap.select.assert_called_once_with("IN")
+        self.assertIs(client.client, self.imap)
+
+    def test_skips_login_without_credentials(self):
+        self.config["imap"]["username"] = None
+        self.config["imap"]["password"] = None
+        self.connect()
+        self.imap.login.assert_not_called()
+        self.imap.select.assert_called_once_with("IN")
+
+    def test_skips_login_with_username_but_no_password(self):
+        self.config["imap"]["password"] = None
+        self.connect()
+        self.imap.login.assert_not_called()
+
+    def test_failed_login_raises(self):
+        self.imap.login.return_value = ("NO", [b"Invalid credentials"])
+        with self.assertRaisesRegex(Exception, "Unable to login"):
+            self.connect()
+        self.imap.select.assert_not_called()
+
+    def test_failed_select_raises(self):
+        self.imap.select.return_value = ("NO", [b"Mailbox doesn't exist"])
+        with self.assertRaisesRegex(Exception, "Unable to select folder"):
+            self.connect()
+
+    def test_connection_error_propagates(self):
+        self.transport.side_effect = ConnectionRefusedError
+        with self.assertRaises(ConnectionRefusedError):
+            self.connect()
+
+    # --- reading ----------------------------------------------------------
+
+    def test_get_mail_ids_returns_decoded_uids(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("OK", [b"4 8 15"])
+        self.assertEqual(client.get_mail_ids(), ["4", "8", "15"])
+        self.imap.uid.assert_called_once_with("SEARCH", "ALL")
+
+    def test_get_mail_ids_empty_inbox(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("OK", [b""])
+        self.assertEqual(client.get_mail_ids(), [])
+
+    def test_get_mail_ids_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Search failed"):
+            client.get_mail_ids()
+
+    def test_fetch_returns_raw_message(self):
+        client = self.connect()
+        raw = b"Subject: hi\r\n\r\nbody"
+        self.imap.uid.return_value = ("OK", [(b"8 (UID 8 RFC822 {24}", raw), b")"])
+        self.assertEqual(client.fetch("8"), raw)
+        self.imap.uid.assert_called_once_with("FETCH", "8:8 RFC822")
+
+    def test_fetch_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Fetch failed"):
+            client.fetch("8")
+
+    # --- changing messages ------------------------------------------------
+
+    def test_mark_delete_sets_deleted_flag(self):
+        client = self.connect()
+        self.call_quietly(client.mark_delete, "8")
+        self.imap.uid.assert_called_once_with("STORE", "8", "+FLAGS", r"(\Deleted)")
+
+    def test_mark_delete_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Failed to mark as deleted msg 8"):
+            self.call_quietly(client.mark_delete, "8")
+
+    def test_copy_copies_to_folder(self):
+        client = self.connect()
+        self.call_quietly(client.copy, "SUCCESS", "8")
+        self.imap.uid.assert_called_once_with("COPY", "8", "SUCCESS")
+
+    def test_copy_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [b"[TRYCREATE] No such mailbox"])
+        with self.assertRaisesRegex(Exception, "Failed to copy msg 8 to SUCCESS"):
+            self.call_quietly(client.copy, "SUCCESS", "8")
+
+    def test_move_copies_then_marks_deleted(self):
+        client = self.connect()
+        self.call_quietly(client.move, "8", "SUCCESS")
+        self.assertEqual(
+            self.imap.uid.call_args_list,
+            [
+                call("COPY", "8", "SUCCESS"),
+                call("STORE", "8", "+FLAGS", r"(\Deleted)"),
+            ],
+        )
+        self.imap.expunge.assert_not_called()
+
+    def test_move_does_not_delete_when_copy_fails(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Failed to copy"):
+            self.call_quietly(client.move, "8", "SUCCESS")
+        self.imap.uid.assert_called_once_with("COPY", "8", "SUCCESS")
+
+    # --- housekeeping -----------------------------------------------------
+
+    def test_expunge(self):
+        client = self.connect()
+        client.expunge()
+        self.imap.expunge.assert_called_once_with()
+
+    def test_connection_close_closes_then_logs_out(self):
+        client = self.connect()
+        manager = MagicMock()
+        manager.attach_mock(self.imap.close, "close")
+        manager.attach_mock(self.imap.logout, "logout")
+        self.call_quietly(client.connection_close)
+        self.assertEqual(manager.mock_calls, [call.close(), call.logout()])
 
 
 if __name__ == "__main__":
