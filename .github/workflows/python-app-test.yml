@@ -13,8 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Pull python image
-        run: docker pull python:3.10-slim
       - name: Build app container
         run: docker compose build daemon
       - name: Run app container
