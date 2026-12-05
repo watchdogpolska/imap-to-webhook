@@ -3,3 +3,8 @@ __pycache__/
 .idea
 .vscode/
 venv/
+
+# Coverage
+.coverage
+coverage.xml
+htmlcov/

@@ -13,6 +13,9 @@ build:
 test:
 	docker-compose run --rm daemon python test.py
 
+coverage: # run tests with coverage and print report
+	docker-compose run --rm daemon sh -c "coverage run test.py && coverage report"
+
 lint: # lint currently staged files
 	pre-commit run
 
