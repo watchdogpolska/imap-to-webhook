@@ -13,13 +13,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Pull python image
-        run: docker pull python:3.10-slim
       - name: Build app container
         run: docker compose build daemon
       - name: Run app container
         run: docker compose up -d daemon
       # - name: Run pre-commit hooks
       #   uses: pre-commit/action@v2.0.0
-      - name: Run tests
-        run: docker compose run daemon python test.py
+      - name: Run tests with coverage
+        run: >-
+          docker compose run --rm daemon
+          sh -c "coverage run test.py && coverage xml && coverage report"
+      - name: Upload coverage to Codecov
+        # yamllint disable-line rule:line-length
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          fail_ci_if_error: false

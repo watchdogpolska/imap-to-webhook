@@ -1,10 +1,18 @@
 
 [tool.black]
 line-length = 88
-target-version = ['py312']
+target-version = ['py314']
 exclude = '''
 /(
     node_modules
     | docs
 )/
 '''
+
+[tool.coverage.run]
+source = ["."]
+omit = ["test.py", "mock/*"]
+relative_files = true
+
+[tool.coverage.report]
+show_missing = true

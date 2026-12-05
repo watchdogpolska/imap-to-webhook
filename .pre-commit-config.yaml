@@ -15,19 +15,30 @@ default_language_version:
   python: python3
 minimum_pre_commit_version: "1.20.0"
 repos:
+  - repo: local
+    hooks:
+      - id: check-python-versions
+        name: Python versions match Dockerfile
+        entry: python3 scripts/check_python_versions.py
+        language: system
+        pass_filenames: false
+        files: >-
+          (?x)^(Dockerfile|Dockerfile\.production|mock/Dockerfile|
+          pyproject\.toml|\.pre-commit-config\.yaml|
+          scripts/check_python_versions\.py)$
   - repo: https://github.com/asottile/pyupgrade
-    rev: v3.21.2
+    rev: v3.22.0
     hooks:
       - id: pyupgrade
         args:
-          - --py3-only
+          - --py314-plus
   - repo: https://github.com/pycqa/isort
-    rev: 9.0.0b5
+    rev: 10.0.0b1
     hooks:
       - id: isort
         args: ["--profile", "black", "--filter-files"]
   - repo: https://github.com/sirosen/check-jsonschema
-    rev: 0.38.0
+    rev: 0.38.2
     hooks:
       - id: check-github-workflows
       - id: check-readthedocs
@@ -36,14 +47,14 @@ repos:
     hooks:
       - id: yamllint
   - repo: https://github.com/psf/black-pre-commit-mirror
-    rev: 26.5.1
+    rev: 26.10.1
     hooks:
       - id: black
         args:
           - --config
           - ./pyproject.toml
   - repo: https://github.com/PyCQA/flake8
-    rev: 7.3.0
+    rev: 7.4.1
     hooks:
       - id: flake8
         args:

@@ -35,22 +35,22 @@ class IMAPClient:
         print("Logged out")
 
     def move(self, msg_id, folder):
-        print("Going to move {} to {}".format(msg_id, folder))
+        print(f"Going to move {msg_id} to {folder}")
         self.copy(folder, msg_id)
         self.mark_delete(msg_id)
 
     def mark_delete(self, msg_id):
-        print("Going to mark as deleted {}".format(msg_id))
+        print(f"Going to mark as deleted {msg_id}")
         delete_result, _ = self.client.uid("STORE", msg_id, "+FLAGS", r"(\Deleted)")
         if delete_result != "OK":
-            raise Exception("Failed to mark as deleted msg {}".format(msg_id))
+            raise Exception(f"Failed to mark as deleted msg {msg_id}")
 
     def copy(self, folder, msg_id):
-        print("Going to copy {} to {}".format(msg_id, folder))
+        print(f"Going to copy {msg_id} to {folder}")
         copy_result, data = self.client.uid("COPY", msg_id, folder)
         if copy_result != "OK":
             print(copy_result, data)
-            raise Exception("Failed to copy msg {} to {}".format(msg_id, folder))
+            raise Exception(f"Failed to copy msg {msg_id} to {folder}")
 
     def expunge(self):
         self.client.expunge()

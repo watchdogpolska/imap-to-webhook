@@ -36,7 +36,7 @@ def _wrap_splitter_with_newline(msg_body, delimiter, content_type="text/plain"):
     def splitter_wrapper(splitter):
         """Wraps splitter with new line"""
         if splitter.start() and msg_body[splitter.start() - 1] != "\n":
-            return "{}{}".format(delimiter, splitter.group())
+            return f"{delimiter}{splitter.group()}"
         else:
             return splitter.group()
 
