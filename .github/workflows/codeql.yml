@@ -1,0 +1,52 @@
+---
+name: "CodeQL Advanced"
+
+on:
+  push:
+    branches:
+      - master
+      - dev
+      - dev_ext
+  pull_request:
+    branches:
+      - master
+      - dev
+      - dev_ext
+  schedule:
+    - cron: "26 19 * * 0"
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Python daemon and parsers; interpreted, so no build needed
+          - language: python
+            build-mode: none
+          # GitHub Actions workflows in .github/workflows
+          - language: actions
+            build-mode: none
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"

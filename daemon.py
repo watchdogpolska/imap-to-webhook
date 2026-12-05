@@ -34,7 +34,7 @@ def loop(config, session, sentry_client=None):
     while True:
         client = IMAPClient(config)
         msg_ids = client.get_mail_ids()
-        print("Found {} mails to download".format(len(msg_ids)))
+        print(f"Found {len(msg_ids)} mails to download")
         print("Identified following msg id", msg_ids)
         any_message = bool(msg_ids)
         if msg_ids:
@@ -48,17 +48,17 @@ def loop(config, session, sentry_client=None):
 
 
 def process_msg(client, msg_id, config, session, sentry_client=None):
-    print("Fetch message ID {}".format(msg_id))
+    print(f"Fetch message ID {msg_id}")
     start = time.time()
     raw_mail = client.fetch(msg_id)
     end = time.time()
-    print("Message downloaded in {} seconds".format(end - start))
+    print(f"Message downloaded in {end - start} seconds")
 
     try:
         start = time.time()
         body = serialize_mail(raw_mail, config["compress_eml"])
         end = time.time()
-        print("Message serialized in {} seconds".format(end - start))
+        print(f"Message serialized in {end - start} seconds")
         res = session.post(config["webhook"], files=body)
         print("Received response:", res.text)
         # detect structured refusal and move to REFUSED folder
@@ -80,13 +80,13 @@ def process_msg(client, msg_id, config, session, sentry_client=None):
         # process real errors
         res.raise_for_status()
         response = res.json()
-        print("Delivered message id {} :".format(msg_id), response)
+        print(f"Delivered message id {msg_id} :", response)
         if config["imap"]["on_success"] == "delete":
             client.mark_delete(msg_id)
         elif config["imap"]["on_success"] == "move":
             client.move(msg_id, config["imap"]["success"])
         else:
-            print("Nothing to do for message id {}".format(msg_id))
+            print(f"Nothing to do for message id {msg_id}")
     except Exception as e:
         sentry_sdk.capture_exception(e)
         client.move(msg_id, config["imap"]["error"])

@@ -1,12 +1,24 @@
+import datetime
 import gzip
+import imaplib
+import io
 import json
 import os
 import re
+import runpy
+import sys
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
+import requests
 from html2text import html2text
 
+import daemon
+import mail_parser
+from config import get_config
+from connection import IMAPClient
 from extract_raw_content import constants, html, text, utils
 from mail_parser import get_text, get_to_plus, parse_mail_from_bytes, serialize_mail
 
@@ -1532,6 +1544,803 @@ that this line is intact."""
         self.assertIn("Pozdrawiam", text["content"])
         self.assertNotIn("Pozdrawiam", text["quote"])
         self.assertIn("nazwa.pl", text["quote"])
+
+
+WEBHOOK = "http://webhook.test/"
+BASE_ENV = {"IMAP_URL": "imap+ssl://user:pass@mail.test/", "WEBHOOK_URL": WEBHOOK}
+
+
+def make_response(status_code, body=b""):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    res = requests.Response()
+    res.status_code = status_code
+    res._content = body
+    res.url = WEBHOOK
+    return res
+
+
+class TestConfig(unittest.TestCase):
+    def test_full_imap_url(self):
+        config = get_config(
+            {
+                "IMAP_URL": "imap+ssl://us%40er:p%40ss%3A@mail.test/"
+                "?inbox=IN&error=ERR&success=OK&refused=REF",
+                "WEBHOOK_URL": WEBHOOK,
+            }
+        )
+        imap = config["imap"]
+        self.assertEqual(imap["hostname"], "mail.test")
+        self.assertEqual(imap["username"], "us@er")
+        self.assertEqual(imap["password"], "p@ss:")
+        self.assertEqual(imap["protocol"], "imap+ssl")
+        self.assertIs(imap["transport"], imaplib.IMAP4_SSL)
+        self.assertEqual(imap["port"], 993)
+        self.assertEqual(imap["inbox"], "IN")
+        self.assertEqual(imap["error"], "ERR")
+        self.assertEqual(imap["success"], "OK")
+        self.assertEqual(imap["refused"], "REF")
+        self.assertEqual(config["webhook"], WEBHOOK)
+
+    def test_defaults(self):
+        config = get_config({"IMAP_URL": "imap://mail.test", "WEBHOOK_URL": WEBHOOK})
+        imap = config["imap"]
+        self.assertIsNone(imap["username"])
+        self.assertIsNone(imap["password"])
+        self.assertIs(imap["transport"], imaplib.IMAP4)
+        self.assertEqual(imap["port"], 143)
+        self.assertEqual(imap["inbox"], "INBOX")
+        self.assertEqual(imap["error"], "ERROR")
+        self.assertEqual(imap["success"], "SUCCESS")
+        self.assertEqual(imap["refused"], "REFUSED")
+        self.assertEqual(imap["on_success"], "move")
+        self.assertFalse(config["compress_eml"])
+        self.assertEqual(config["delay"], 60)
+        self.assertIsNone(config["sentry_dsn"])
+
+    def test_env_overrides(self):
+        config = get_config(
+            {
+                **BASE_ENV,
+                # Three S's: legacy spelling kept for backwards compatibility.
+                "ON_SUCCESSS": "delete",
+                "COMPRESS_EML": "true",
+                "DELAY": "5",
+                "SENTRY_DSN": "https://key@sentry.test/1",
+            }
+        )
+        self.assertEqual(config["imap"]["on_success"], "delete")
+        self.assertTrue(config["compress_eml"])
+        self.assertEqual(config["delay"], 5)
+        self.assertEqual(config["sentry_dsn"], "https://key@sentry.test/1")
+
+    def test_correctly_spelled_on_success_is_ignored(self):
+        config = get_config({**BASE_ENV, "ON_SUCCESS": "delete"})
+        self.assertEqual(config["imap"]["on_success"], "move")
+
+    def test_compress_eml_only_true_for_lowercase_true(self):
+        for value in ("True", "1", "yes"):
+            with self.subTest(value=value):
+                config = get_config({**BASE_ENV, "COMPRESS_EML": value})
+                self.assertFalse(config["compress_eml"])
+
+    def test_unsupported_scheme_raises(self):
+        with self.assertRaises(KeyError):
+            get_config({"IMAP_URL": "pop3://mail.test", "WEBHOOK_URL": WEBHOOK})
+
+    def test_missing_required_env_raises(self):
+        with self.assertRaises(KeyError):
+            get_config({"IMAP_URL": "imap://mail.test"})
+        with self.assertRaises(KeyError):
+            get_config({"WEBHOOK_URL": WEBHOOK})
+
+
+class TestProcessMsg(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config(BASE_ENV)
+        self.client = MagicMock()
+        self.client.fetch.return_value = get_email_as_bytes("html_only.eml")
+        self.session = MagicMock()
+        sentry_patcher = patch("daemon.sentry_sdk")
+        self.sentry = sentry_patcher.start()
+        self.addCleanup(sentry_patcher.stop)
+
+    def process(self, response=None):
+        if response is not None:
+            self.session.post.return_value = response
+        with redirect_stdout(io.StringIO()):
+            daemon.process_msg(self.client, b"7", self.config, self.session)
+
+    def assert_moved_to_error(self):
+        self.client.move.assert_called_once_with(b"7", "ERROR")
+        self.client.mark_delete.assert_not_called()
+        self.sentry.capture_exception.assert_called_once()
+
+    def test_posts_serialized_mail_to_webhook(self):
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.fetch.assert_called_once_with(b"7")
+        url = self.session.post.call_args.args[0]
+        files = self.session.post.call_args.kwargs["files"]
+        self.assertEqual(url, WEBHOOK)
+        self.assertIn("manifest", [name for name, _ in files])
+        self.assertIn("eml", [name for name, _ in files])
+
+    def test_success_moves_to_success_folder(self):
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.move.assert_called_once_with(b"7", "SUCCESS")
+        self.client.mark_delete.assert_not_called()
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_success_with_delete_marks_deleted(self):
+        self.config["imap"]["on_success"] = "delete"
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.mark_delete.assert_called_once_with(b"7")
+        self.client.move.assert_not_called()
+
+    def test_success_with_other_action_leaves_message(self):
+        self.config["imap"]["on_success"] = "nothing"
+        self.process(make_response(200, {"status": "OK"}))
+        self.client.mark_delete.assert_not_called()
+        self.client.move.assert_not_called()
+
+    def test_refused_moves_to_refused_folder(self):
+        self.process(make_response(422, {"status": "REFUSED", "reason": "spam"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_refused_without_folder_in_config_uses_default(self):
+        del self.config["imap"]["refused"]
+        self.process(make_response(400, {"status": "REFUSED"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+
+    def test_client_error_without_refused_marker_moves_to_error(self):
+        self.process(make_response(400, {"status": "INVALID"}))
+        self.assert_moved_to_error()
+
+    def test_client_error_with_non_json_body_moves_to_error(self):
+        self.process(make_response(404, b"<html>Not Found</html>"))
+        self.assert_moved_to_error()
+
+    def test_client_error_with_json_list_moves_to_error(self):
+        self.process(make_response(400, ["REFUSED"]))
+        self.assert_moved_to_error()
+
+    def test_server_error_moves_to_error(self):
+        self.process(make_response(503, b"Service Unavailable"))
+        self.assert_moved_to_error()
+
+    def test_server_error_with_refused_marker_is_treated_as_refused(self):
+        # Current behaviour: the refusal check is `status_code >= 400`,
+        # so a 5xx carrying the REFUSED marker is also treated as refused.
+        self.process(make_response(500, {"status": "REFUSED"}))
+        self.client.move.assert_called_once_with(b"7", "REFUSED")
+        self.sentry.capture_exception.assert_not_called()
+
+    def test_success_with_non_json_body_moves_to_error(self):
+        self.process(make_response(200, b"ok"))
+        self.assert_moved_to_error()
+
+    def test_network_error_moves_to_error(self):
+        self.session.post.side_effect = requests.ConnectionError("down")
+        self.process()
+        self.assert_moved_to_error()
+
+    def test_serialization_error_moves_to_error_without_posting(self):
+        with patch("daemon.serialize_mail", side_effect=ValueError("bad mail")):
+            self.process()
+        self.session.post.assert_not_called()
+        self.assert_moved_to_error()
+
+    def test_compress_eml_setting_is_passed_to_serializer(self):
+        self.config["compress_eml"] = True
+        with patch("daemon.serialize_mail", return_value=[]) as serialize:
+            self.process(make_response(200, {"status": "OK"}))
+        serialize.assert_called_once_with(self.client.fetch.return_value, True)
+
+
+class StopLoop(Exception):
+    pass
+
+
+class TestLoop(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config({**BASE_ENV, "DELAY": "7"})
+        self.session = MagicMock()
+        for target in ("daemon.IMAPClient", "daemon.process_msg", "daemon.time"):
+            patcher = patch(target)
+            setattr(self, target.split(".")[1], patcher.start())
+            self.addCleanup(patcher.stop)
+        self.time.sleep.side_effect = StopLoop
+        self.client = self.IMAPClient.return_value
+
+    def run_loop(self):
+        with redirect_stdout(io.StringIO()), self.assertRaises(StopLoop):
+            daemon.loop(self.config, self.session)
+
+    def test_processes_one_message_per_iteration_without_sleeping(self):
+        self.client.get_mail_ids.side_effect = [[b"1", b"2"], [b"2"], []]
+        self.run_loop()
+        self.assertEqual(
+            self.process_msg.call_args_list,
+            [
+                call(self.client, b"1", self.config, self.session, None),
+                call(self.client, b"2", self.config, self.session, None),
+            ],
+        )
+        self.assertEqual(self.IMAPClient.call_count, 3)
+        self.assertEqual(self.client.expunge.call_count, 3)
+        self.assertEqual(self.client.connection_close.call_count, 3)
+        self.time.sleep.assert_called_once_with(7)
+
+    def test_sleeps_when_inbox_empty(self):
+        self.client.get_mail_ids.return_value = []
+        self.run_loop()
+        self.process_msg.assert_not_called()
+        self.client.expunge.assert_called_once()
+        self.client.connection_close.assert_called_once()
+        self.time.sleep.assert_called_once_with(7)
+
+
+class TestDaemonMain(unittest.TestCase):
+    def setUp(self):
+        for target in ("daemon.loop", "daemon.sentry_sdk"):
+            patcher = patch(target)
+            setattr(self, target.split(".")[1], patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def run_main(self, env):
+        out = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+            daemon.main()
+        return out.getvalue()
+
+    def test_masks_password_in_printed_config(self):
+        output = self.run_main(
+            {"IMAP_URL": "imap://user:s3cret@mail.test/", "WEBHOOK_URL": WEBHOOK}
+        )
+        self.assertNotIn("s3cret", output)
+        self.assertIn("********", output)
+        config = self.loop.call_args.args[0]
+        self.assertEqual(config["imap"]["password"], "s3cret")
+
+    def test_without_sentry_runs_loop(self):
+        self.run_main(BASE_ENV)
+        self.sentry_sdk.init.assert_called_once_with(dsn=None, traces_sample_rate=1.0)
+        self.loop.assert_called_once()
+        self.assertIsInstance(self.loop.call_args.args[1], requests.Session)
+
+    def test_with_sentry_reports_loop_crash(self):
+        self.loop.side_effect = RuntimeError("boom")
+        self.run_main({**BASE_ENV, "SENTRY_DSN": "https://key@sentry.test/1"})
+        self.sentry_sdk.init.assert_called_once_with(
+            dsn="https://key@sentry.test/1", traces_sample_rate=1.0
+        )
+        self.sentry_sdk.capture_exception.assert_called_once_with(self.loop.side_effect)
+
+    def test_without_sentry_loop_crash_propagates(self):
+        self.loop.side_effect = RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            self.run_main(BASE_ENV)
+
+
+class TestIMAPClient(unittest.TestCase):
+    def setUp(self):
+        self.config = get_config(
+            {
+                "IMAP_URL": "imap+ssl://user:pass@mail.test/?inbox=IN",
+                "WEBHOOK_URL": WEBHOOK,
+            }
+        )
+        self.transport = MagicMock()
+        self.config["imap"]["transport"] = self.transport
+        self.imap = self.transport.return_value
+        self.imap.login.return_value = ("OK", [b"Logged in"])
+        self.imap.select.return_value = ("OK", [b"3"])
+        self.imap.uid.return_value = ("OK", [None])
+
+    def connect(self):
+        with redirect_stdout(io.StringIO()):
+            return IMAPClient(self.config)
+
+    def call_quietly(self, func, *args):
+        with redirect_stdout(io.StringIO()):
+            return func(*args)
+
+    # --- connecting -------------------------------------------------------
+
+    def test_connects_logs_in_and_selects_inbox(self):
+        client = self.connect()
+        self.transport.assert_called_once_with(host="mail.test", port=993)
+        self.imap.login.assert_called_once_with("user", "pass")
+        self.imap.select.assert_called_once_with("IN")
+        self.assertIs(client.client, self.imap)
+
+    def test_skips_login_without_credentials(self):
+        self.config["imap"]["username"] = None
+        self.config["imap"]["password"] = None
+        self.connect()
+        self.imap.login.assert_not_called()
+        self.imap.select.assert_called_once_with("IN")
+
+    def test_skips_login_with_username_but_no_password(self):
+        self.config["imap"]["password"] = None
+        self.connect()
+        self.imap.login.assert_not_called()
+
+    def test_failed_login_raises(self):
+        self.imap.login.return_value = ("NO", [b"Invalid credentials"])
+        with self.assertRaisesRegex(Exception, "Unable to login"):
+            self.connect()
+        self.imap.select.assert_not_called()
+
+    def test_failed_select_raises(self):
+        self.imap.select.return_value = ("NO", [b"Mailbox doesn't exist"])
+        with self.assertRaisesRegex(Exception, "Unable to select folder"):
+            self.connect()
+
+    def test_connection_error_propagates(self):
+        self.transport.side_effect = ConnectionRefusedError
+        with self.assertRaises(ConnectionRefusedError):
+            self.connect()
+
+    # --- reading ----------------------------------------------------------
+
+    def test_get_mail_ids_returns_decoded_uids(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("OK", [b"4 8 15"])
+        self.assertEqual(client.get_mail_ids(), ["4", "8", "15"])
+        self.imap.uid.assert_called_once_with("SEARCH", "ALL")
+
+    def test_get_mail_ids_empty_inbox(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("OK", [b""])
+        self.assertEqual(client.get_mail_ids(), [])
+
+    def test_get_mail_ids_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Search failed"):
+            client.get_mail_ids()
+
+    def test_fetch_returns_raw_message(self):
+        client = self.connect()
+        raw = b"Subject: hi\r\n\r\nbody"
+        self.imap.uid.return_value = ("OK", [(b"8 (UID 8 RFC822 {24}", raw), b")"])
+        self.assertEqual(client.fetch("8"), raw)
+        self.imap.uid.assert_called_once_with("FETCH", "8:8 RFC822")
+
+    def test_fetch_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Fetch failed"):
+            client.fetch("8")
+
+    # --- changing messages ------------------------------------------------
+
+    def test_mark_delete_sets_deleted_flag(self):
+        client = self.connect()
+        self.call_quietly(client.mark_delete, "8")
+        self.imap.uid.assert_called_once_with("STORE", "8", "+FLAGS", r"(\Deleted)")
+
+    def test_mark_delete_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Failed to mark as deleted msg 8"):
+            self.call_quietly(client.mark_delete, "8")
+
+    def test_copy_copies_to_folder(self):
+        client = self.connect()
+        self.call_quietly(client.copy, "SUCCESS", "8")
+        self.imap.uid.assert_called_once_with("COPY", "8", "SUCCESS")
+
+    def test_copy_failure_raises(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [b"[TRYCREATE] No such mailbox"])
+        with self.assertRaisesRegex(Exception, "Failed to copy msg 8 to SUCCESS"):
+            self.call_quietly(client.copy, "SUCCESS", "8")
+
+    def test_move_copies_then_marks_deleted(self):
+        client = self.connect()
+        self.call_quietly(client.move, "8", "SUCCESS")
+        self.assertEqual(
+            self.imap.uid.call_args_list,
+            [
+                call("COPY", "8", "SUCCESS"),
+                call("STORE", "8", "+FLAGS", r"(\Deleted)"),
+            ],
+        )
+        self.imap.expunge.assert_not_called()
+
+    def test_move_does_not_delete_when_copy_fails(self):
+        client = self.connect()
+        self.imap.uid.return_value = ("NO", [None])
+        with self.assertRaisesRegex(Exception, "Failed to copy"):
+            self.call_quietly(client.move, "8", "SUCCESS")
+        self.imap.uid.assert_called_once_with("COPY", "8", "SUCCESS")
+
+    # --- housekeeping -----------------------------------------------------
+
+    def test_expunge(self):
+        client = self.connect()
+        client.expunge()
+        self.imap.expunge.assert_called_once_with()
+
+    def test_connection_close_closes_then_logs_out(self):
+        client = self.connect()
+        manager = MagicMock()
+        manager.attach_mock(self.imap.close, "close")
+        manager.attach_mock(self.imap.logout, "logout")
+        self.call_quietly(client.connection_close)
+        self.assertEqual(manager.mock_calls, [call.close(), call.logout()])
+
+
+def make_mime(*parts, headers=None):
+    """Build a raw multipart/mixed message from (part_headers, body) pairs."""
+    boundary = "BOUNDARY"
+    lines = [
+        "From: Alice <alice@example.com>",
+        "To: bob@example.com",
+        "Subject: test",
+        headers,
+        "MIME-Version: 1.0",
+        f'Content-Type: multipart/mixed; boundary="{boundary}"',
+        "",
+    ]
+    for part_headers, body in parts:
+        lines += [f"--{boundary}", part_headers, "", body]
+    lines.append(f"--{boundary}--")
+    return "\r\n".join(line for line in lines if line is not None).encode()
+
+
+def make_simple(headers, body="Hello"):
+    return (headers + "\r\n\r\n" + body).encode()
+
+
+class TestValidateAndNormalize(unittest.TestCase):
+    def test_empty_values(self):
+        self.assertIsNone(mail_parser.validate_and_normalize(None))
+        self.assertIsNone(mail_parser.validate_and_normalize(""))
+
+    def test_strips_brackets_quotes_and_lowercases(self):
+        for raw in (" <John.Doe@Example.COM> ", '"john.doe@example.com"'):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    mail_parser.validate_and_normalize(raw), "john.doe@example.com"
+                )
+
+    def test_internal_domain_accepted_by_fallback(self):
+        self.assertEqual(
+            mail_parser.validate_and_normalize("Admin@Intranet"), "admin@intranet"
+        )
+
+    def test_invalid_addresses_rejected(self):
+        for raw in ("not an email", "a@b@c", "@example.com", "user@"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(mail_parser.validate_and_normalize(raw))
+
+
+class TestExtractEmails(unittest.TestCase):
+    def test_empty(self):
+        for source in (None, "", [], {}):
+            with self.subTest(source=source):
+                self.assertEqual(mail_parser.extract_emails(source), [])
+
+    def test_name_email_tuples(self):
+        source = [("A", "A@Example.com"), ("B", ""), ("C", "invalid")]
+        self.assertEqual(mail_parser.extract_emails(source), ["a@example.com"])
+
+    def test_list_of_dicts(self):
+        source = [
+            {"email": "a@example.com"},
+            {"address": "b@example.com", "display_name": "B"},
+            {},
+            {"name": "no address"},
+        ]
+        self.assertEqual(
+            mail_parser.extract_emails(source), ["a@example.com", "b@example.com"]
+        )
+
+    def test_single_dict(self):
+        self.assertEqual(
+            mail_parser.extract_emails({"name": "C", "email": "c@example.com"}),
+            ["c@example.com"],
+        )
+        self.assertEqual(mail_parser.extract_emails({"name": "C"}), [])
+
+    def test_header_string(self):
+        self.assertEqual(
+            mail_parser.extract_emails('"Doe, A" <a@example.com>, b@example.com'),
+            ["a@example.com", "b@example.com"],
+        )
+
+    def test_unsupported_shapes_return_empty(self):
+        # A plain list of address strings is not one of the supported shapes.
+        self.assertEqual(mail_parser.extract_emails(["a@example.com"]), [])
+        self.assertEqual(mail_parser.extract_emails(42), [])
+
+
+class TestStrHeader(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(mail_parser._str_header(None), "")
+        self.assertEqual(mail_parser._str_header(""), "")
+
+    def test_decodes_rfc2047(self):
+        encoded = "=?utf-8?q?Za=C5=BC=C3=B3=C5=82=C4=87?= =?iso-8859-2?b?vw==?="
+        self.assertEqual(mail_parser._str_header(encoded), "Zażółćż")
+
+    def test_unknown_charset_returns_raw_value(self):
+        raw = "=?x-unknown?q?abc?="
+        self.assertEqual(mail_parser._str_header(raw), raw)
+
+
+class TestMailAdapterHeaders(unittest.TestCase):
+    def test_reads_headers(self):
+        mail = parse_mail_from_bytes(
+            make_simple(
+                "From: Alice <alice@example.com>\r\n"
+                "To: bob@example.com, Carol <carol@example.com>\r\n"
+                "Cc: dave@example.com\r\n"
+                "Bcc: erin@example.com\r\n"
+                "Delivered-To: inbox@example.com\r\n"
+                "Subject: =?utf-8?q?Cze=C5=9B=C4=87?=\r\n"
+                "Message-ID: <id@example.com>\r\n"
+                "Auto-Submitted: auto-replied\r\n"
+                "Date: Mon, 1 Jan 2024 10:00:00 +0100\r\n"
+                "Received: from a by b for <frank@example.com>; Mon, 1 Jan 2024"
+            )
+        )
+        self.assertEqual(mail._from, [("Alice", "alice@example.com")])
+        self.assertEqual(len(mail.to), 2)
+        self.assertEqual(mail.cc, [("", "dave@example.com")])
+        self.assertEqual(mail.bcc, [("", "erin@example.com")])
+        self.assertEqual(mail.delivered_to, [("", "inbox@example.com")])
+        self.assertEqual(mail.subject, "Cześć")
+        self.assertEqual(mail.message_id, "<id@example.com>")
+        self.assertEqual(mail.auto_submitted, "auto-replied")
+        self.assertEqual(mail.date.isoformat(), "2024-01-01T10:00:00+01:00")
+        self.assertEqual(mail.received[0]["for"], "<frank@example.com>")
+        self.assertEqual(mail.text_plain, ["Hello"])
+
+    def test_missing_headers_have_empty_defaults(self):
+        mail = parse_mail_from_bytes(make_simple("X-Nothing: here"))
+        self.assertEqual(mail._from, [])
+        self.assertEqual(mail.to, [])
+        self.assertEqual(mail.subject, "")
+        self.assertEqual(mail.message_id, "")
+        self.assertIsNone(mail.date)
+        self.assertEqual(mail.received, [])
+
+    def test_date_without_timezone_is_naive(self):
+        mail = parse_mail_from_bytes(make_simple("Date: 1 Jan 2024 10:00:00"))
+        self.assertEqual(mail.date, datetime.datetime(2024, 1, 1, 10, 0))
+
+    def test_unparseable_dates_become_none(self):
+        for value in ("garbage", "Mon, 1 Jan 2024 25:61:00 +0000"):
+            with self.subTest(value=value):
+                mail = parse_mail_from_bytes(make_simple(f"Date: {value}"))
+                self.assertIsNone(mail.date)
+
+    def test_received_without_for_clause(self):
+        mail = parse_mail_from_bytes(
+            make_simple("Received: from a by b; Mon, 1 Jan 2024")
+        )
+        self.assertEqual(mail.received, [{"others": "from a by b; Mon, 1 Jan 2024"}])
+
+
+class TestMailAdapterParts(unittest.TestCase):
+    def test_text_and_html_parts(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain; charset=utf-8", "plain"),
+                ("Content-Type: text/html; charset=utf-8", "<p>html</p>"),
+            )
+        )
+        self.assertEqual(mail.text_plain, ["plain"])
+        self.assertEqual(mail.text_html, ["<p>html</p>"])
+        self.assertEqual(mail.attachments, [])
+
+    def test_charset_decoding(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                (
+                    "Content-Type: text/plain; charset=iso-8859-2\r\n"
+                    "Content-Transfer-Encoding: base64",
+                    "v7Y=",
+                )
+            )
+        )
+        self.assertEqual(mail.text_plain, ["żś"])
+
+    def test_unknown_charset_falls_back_to_utf8(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: text/plain; charset=x-unknown", "café"))
+        )
+        self.assertEqual(mail.text_plain, ["café"])
+
+    def test_named_attachment_with_encoded_filename(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain", "body"),
+                (
+                    "Content-Type: application/pdf\r\n"
+                    'Content-Disposition: attachment; filename="=?utf-8?q?'
+                    'r=C3=B3=C5=BCa.pdf?="\r\n'
+                    "Content-Transfer-Encoding: base64",
+                    "JVBERg==",
+                ),
+            )
+        )
+        self.assertEqual(
+            mail.attachments, [{"filename": "róża.pdf", "payload": b"%PDF"}]
+        )
+        self.assertEqual(mail.text_plain, ["body"])
+
+    def test_inline_part_with_content_id_uses_it_as_filename(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                (
+                    "Content-Type: image/png\r\nContent-ID: <logo@example.com>\r\n"
+                    "Content-Transfer-Encoding: base64",
+                    "iVBORw==",
+                )
+            )
+        )
+        self.assertEqual(mail.attachments[0]["filename"], "<logo@example.com>")
+        self.assertEqual(mail.attachments[0]["payload"], b"\x89PNG")
+
+    def test_text_part_with_content_id_stays_text(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: text/html\r\nContent-ID: <x@y>", "<b>hi</b>"))
+        )
+        self.assertEqual(mail.attachments, [])
+        self.assertEqual(mail.text_html, ["<b>hi</b>"])
+
+    def test_rtf_part_becomes_attachment(self):
+        for ctype in ("text/rtf", "application/rtf"):
+            with self.subTest(ctype=ctype):
+                mail = parse_mail_from_bytes(
+                    make_mime((f"Content-Type: {ctype}", "{\\rtf1 hi}"))
+                )
+                self.assertEqual(len(mail.attachments), 1)
+                self.assertRegex(
+                    mail.attachments[0]["filename"], r"^[0-9a-f]{32}\.rtf$"
+                )
+                self.assertEqual(mail.text_plain, [])
+
+    def test_unnamed_attachment_disposition_gets_txt_name(self):
+        mail = parse_mail_from_bytes(
+            make_mime(
+                ("Content-Type: text/plain", "body"),
+                ("Content-Type: text/plain\r\nContent-Disposition: attachment", "log"),
+            )
+        )
+        self.assertEqual(mail.text_plain, ["body"])
+        self.assertEqual(len(mail.attachments), 1)
+        self.assertRegex(mail.attachments[0]["filename"], r"^[0-9a-f]{32}\.txt$")
+        self.assertEqual(mail.attachments[0]["payload"], b"log")
+
+    def test_unnamed_binary_part_is_ignored(self):
+        mail = parse_mail_from_bytes(
+            make_mime(("Content-Type: application/octet-stream", "data"))
+        )
+        self.assertEqual(mail.attachments, [])
+        self.assertEqual(mail.text_plain, [])
+        self.assertEqual(mail.text_html, [])
+
+
+class TestMailParserHelpers(unittest.TestCase):
+    def test_get_text_plain_only(self):
+        mail = SimpleNamespace(text_html=[], text_plain=["Just text"])
+        result = get_text(mail)
+        self.assertEqual(result["content"], "Just text")
+        self.assertEqual(result["html_content"], "")
+        self.assertEqual(result["html_quote"], "")
+
+    def test_get_text_empty_mail(self):
+        result = get_text(SimpleNamespace(text_html=[], text_plain=[]))
+        self.assertEqual(
+            result, {"html_content": "", "content": "", "html_quote": "", "quote": ""}
+        )
+
+    def test_get_auto_reply_type(self):
+        report = "multipart/report; report-type=disposition-notification"
+        cases = [
+            (report, "", "disposition-notification"),
+            ("text/plain", "Auto-Replied", "vacation-reply"),
+            ("text/plain", "auto-generated", None),
+            ("text/plain", "", None),
+        ]
+        for content_type, auto_submitted, want in cases:
+            with self.subTest(content_type=content_type, auto=auto_submitted):
+                mail = SimpleNamespace(
+                    content_type=content_type, auto_submitted=auto_submitted
+                )
+                self.assertEqual(mail_parser.get_auto_reply_type(mail), want)
+
+    def test_get_to_plus_collects_all_recipients(self):
+        mail = SimpleNamespace(
+            to=[("", "To@example.com")],
+            delivered_to=[("", "delivered@example.com")],
+            cc=[("", "cc@example.com")],
+            bcc=[("", "bcc@example.com")],
+            received=[
+                {"others": "by mx for other@example.com; date"},
+                {"others": "x", "for": "<for@example.com>"},
+                {"others": "no recipient here"},
+            ],
+        )
+        self.assertEqual(
+            sorted(get_to_plus(mail)),
+            [
+                "bcc@example.com",
+                "cc@example.com",
+                "delivered@example.com",
+                "for@example.com",
+                "other@example.com",
+                "to@example.com",
+            ],
+        )
+
+    def test_get_attachments_skips_unusable_payload(self):
+        mail = SimpleNamespace(
+            message_id="<m@example.com>",
+            attachments=[
+                {"filename": "bad.txt", "payload": "not bytes"},
+                {"filename": "good.bin", "payload": b"\x00\x01"},
+            ],
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            attachments = mail_parser.get_attachments(mail)
+        self.assertEqual(len(attachments), 1)
+        name, data, mime = attachments[0]
+        self.assertEqual(
+            (name, data.read(), mime),
+            ("good.bin", b"\x00\x01", "application/octet-stream"),
+        )
+        self.assertIn("bad.txt", out.getvalue())
+
+    def test_get_eml(self):
+        raw = b"Subject: x\r\n\r\nbody"
+        self.assertEqual(mail_parser.get_eml(raw, False), raw)
+        self.assertEqual(gzip.decompress(mail_parser.get_eml(raw, True)), raw)
+
+    def test_manifest_without_date(self):
+        mail = parse_mail_from_bytes(make_simple("Subject: no date"))
+        manifest = mail_parser.get_manifest(mail, False)
+        self.assertEqual(manifest["headers"]["date"], [])
+        self.assertEqual(manifest["version"], "v2")
+        self.assertEqual(manifest["files_count"], 0)
+        self.assertEqual(manifest["eml"], {"compressed": False})
+
+    def test_serialize_mail_compressed(self):
+        raw = make_mime(
+            ("Content-Type: text/plain", "body"),
+            (
+                "Content-Type: application/pdf\r\n"
+                'Content-Disposition: attachment; filename="a.pdf"',
+                "pdf",
+            ),
+        )
+        parts = serialize_mail(raw, compress_eml=True)
+        self.assertEqual([name for name, _ in parts], ["manifest", "eml", "attachment"])
+        manifest = json.loads(parts[0][1][1].read())
+        self.assertTrue(manifest["eml"]["compressed"])
+        self.assertEqual(manifest["file_names"], [{"filename": "a.pdf"}])
+        eml_name, eml_data, eml_mime = parts[1][1]
+        self.assertRegex(eml_name, r"^[0-9a-f]{32}\.eml\.gz$")
+        self.assertEqual(eml_mime, "application/gzip")
+        self.assertEqual(gzip.decompress(eml_data.read()), raw)
+        self.assertEqual(parts[2][1][0], "a.pdf")
+
+    def test_cli_prints_manifest(self):
+        path = os.path.join(os.path.dirname(__file__), "mails", "html_only.eml")
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["mail_parser.py", path]), redirect_stdout(out):
+            runpy.run_path(mail_parser.__file__, run_name="__main__")
+        manifest = json.loads(out.getvalue())
+        self.assertEqual(manifest["version"], "v2")
+        self.assertIn("headers", manifest)
 
 
 if __name__ == "__main__":

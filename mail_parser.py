@@ -329,7 +329,7 @@ def serialize_mail(raw_mail, compress_eml=False):
     )
     # Build eml
     eml_ext = "eml.gz" if compress_eml else "eml"
-    eml_name = "{}.{}".format(uuid.uuid4().hex, eml_ext)
+    eml_name = f"{uuid.uuid4().hex}.{eml_ext}"
     eml_mime = GZ_MIME if compress_eml else EML_MIME
 
     files.append(
