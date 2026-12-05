@@ -1,4 +1,4 @@
-__version__ = "1.3.22.deps"
+__version__ = "1.3.23"
 
 if __name__ == "__main__":
     print(f"v{__version__}")
