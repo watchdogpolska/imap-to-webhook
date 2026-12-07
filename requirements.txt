@@ -2,7 +2,7 @@ html2text==2025.4.15
 requests==2.34.2
 sentry-sdk==2.77.0
 ipdb==0.13.13
-lxml==6.2.0
+lxml==6.2.1
 cssselect==1.6.0
 beautifulsoup4==4.15.0
 email-validator==2.4.0
