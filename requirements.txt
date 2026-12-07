@@ -1,6 +1,6 @@
 html2text==2025.4.15
 requests==2.34.2
-sentry-sdk==2.77.0
+sentry-sdk==3.0.2
 ipdb==0.13.13
 lxml==6.2.0
 cssselect==1.6.0
